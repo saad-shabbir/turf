@@ -55,8 +55,15 @@ export async function receiveEvent(event: VisitEvent, fix?: {lat:number;lng:numb
   const state=await read("cs:tracking",initial,db);
   if(expected&&!sameCapture(state,expected))return;
   const button=await read<{owner:string}|null>("cs:button_workout",null,db);
-  if(event.source==="geofence"&&button?.owner===state.owner)return;
   if(!state.owner|| (event.source==="geofence"&&state.paused))return;
+  if(event.source==="geofence"&&button?.owner===state.owner){
+   // A button or photo timer owns the workout, so no arrival opens. A native EXIT
+   // still has to be remembered: iOS sends it once, and without it the next real
+   // arrival at this place would be ignored as "initial presence".
+   if(event.kind==="EXIT"&&!event.recovered&&state.places.some(p=>p.id===event.place_id)&&!state.outside.includes(event.place_id))
+    await write("cs:tracking",{...state,outside:[...state.outside,event.place_id]},db);
+   return;
+  }
   if(await db.getFirstAsync("SELECT event_id FROM cs_outbox WHERE event_id=?",event.event_id))return;
   let place=state.places.find(p=>p.id===event.place_id&&p.enabled);if(!place)return;
   if(event.kind==="ENTER"&&fix){const nearest=[...state.places].filter(p=>p.enabled&&distanceMeters(fix,p)<=p.radius_m).sort((a,b)=>distanceMeters(fix,a)-distanceMeters(fix,b))[0];if(nearest)place=nearest;event={...event,place_id:place.id};}
@@ -84,7 +91,14 @@ export async function receiveEvent(event: VisitEvent, fix?: {lat:number;lng:numb
    if(Date.parse(event.observed_at)<Date.parse(candidate.entered_at))throw new Error("Your phone clock changed. Please try again.");
    if(event.kind==="SELECT"){const chosen=activity(event.activity_key??"");if(chosen.key!==event.activity_key)throw new Error("Choose a workout type.");candidate={...candidate,activity_key:chosen.key,workout_label:chosen.label};}
    else if(event.kind==="RESTART"){candidate={...candidate,entered_at:event.observed_at};state.departure=null;state.boundary_exit_at=null;await write("cs:fixes",[],db);}
-   else {candidate=null;stopFixes=true;qualified=true;state.outside=state.outside.filter(id=>id!==place.id);await write("cs:workout_saved",event.event_id,db);}
+   else {
+    candidate=null;stopFixes=true;qualified=true;
+    // If iOS already sent this place's EXIT during the workout, it will not send
+    // another one when the person really leaves, so the place counts as outside now.
+    // Otherwise the coming EXIT marks it.
+    state.outside=state.boundary_exit_at?[...state.outside.filter(id=>id!==place.id),place.id]:state.outside.filter(id=>id!==place.id);
+    await write("cs:workout_saved",event.event_id,db);
+   }
   }else if(event.kind==="ENTER"){
    if(candidate)reason="A visit is already open";
    else if(event.source==="geofence"&&!state.outside.includes(place.id))reason="Initial presence ignored; leave once to establish an arrival";
@@ -105,9 +119,11 @@ export async function receiveEvent(event: VisitEvent, fix?: {lat:number;lng:numb
   const logs=await read<TrackingLog[]>("cs:logs",[],db);logs.push({at:event.observed_at,kind:event.kind,source:event.source,reason,place_id:place.id});
   await write("cs:logs",logs.slice(-100),db);await write("cs:tracking",{...state,[key]:candidate},db);if(event.source==='geofence')await write('cs:last_callback',event.observed_at,db);
  });
+ // Start the backup location updates first: iOS gives a background region event
+ // only a few seconds, and the arrival alert below waits on the network.
+ if(startFixes||confirmExit)await ensureVisitFixes().catch(()=>write('cs:task_error','Arrival saved, but backup location updates could not start. Open the app to check tracking.'));
  await syncWorkoutLiveActivity().catch(()=>{});
  if(arrival){await notifyArrival(arrival.name,event.event_id).catch(()=>{});await announceArrival().catch(()=>{});}
- if(startFixes||confirmExit)await ensureVisitFixes().catch(()=>write('cs:task_error','Arrival saved, but backup location updates could not start. Open the app to check tracking.'));
  if(stopFixes&&await Location.hasStartedLocationUpdatesAsync(FIX_TASK))await Location.stopLocationUpdatesAsync(FIX_TASK);
  if(refreshRegions){const state=await trackingState();if(!state.paused)await registerRegions(state).catch(()=>{});}
  await syncVisits().catch(async()=>{if(qualified)await notifyPendingVisit(event.event_id).catch(()=>{});});
@@ -217,6 +233,8 @@ export async function trackingNotice(snapshot:Snapshot){
  const state=await trackingState();const permission=await Location.getBackgroundPermissionsAsync();
  if(permission.status!=='granted')return 'Sessions only count while the app is open — turn on Always in Settings.';
  if(!await Location.hasServicesEnabledAsync())return 'Location is turned off. Open Settings to count your sessions.';
+ // iOS turns off region monitoring when Precise Location is off, so arrivals never fire.
+ if((await Location.getForegroundPermissionsAsync()).ios?.accuracy==='reduced')return 'Precise Location is off, so ClassStreak can’t tell when you arrive. Turn it on in Settings.';
  if(state.paused)return 'Automatic tracking is paused. Tap to manage.';
  const now=new Date();const day=new Intl.DateTimeFormat('en-CA',{timeZone:snapshot.profile.tz}).format(now);const hour=Number(new Intl.DateTimeFormat('en-US',{timeZone:snapshot.profile.tz,hour:'numeric',hourCycle:'h23'}).format(now));
  const last=await read('cs:last_fix',await read('cs:started_at',now.toISOString()));
